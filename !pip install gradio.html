@@ -1,0 +1,75 @@
+!pip install gradio
+import torch
+from torchvision import models, transforms
+import gradio as gr
+from PIL import Image
+import requests
+import time # 引入時間模組
+
+# 1. 載入預訓練的輕量化模型
+mobilenet = models.mobilenet_v3_small(weights=models.MobileNet_V3_Small_Weights.DEFAULT)
+mobilenet.eval()
+
+efficientnet = models.efficientnet_b0(weights=models.EfficientNet_B0_Weights.DEFAULT)
+efficientnet.eval()
+
+# 2. 準備 ImageNet 的 1000 種分類標籤
+LABELS_URL = "https://raw.githubusercontent.com/anishathalye/imagenet-simple-labels/master/imagenet-simple-labels.json"
+labels = requests.get(LABELS_URL).json()
+
+# 3. 定義影像預處理流程
+preprocess = transforms.Compose([
+    transforms.Resize(256),
+    transforms.CenterCrop(224),
+    transforms.ToTensor(),
+    transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+])
+
+# 4. 定義預測與計時函數
+def predict_image(img):
+    img_tensor = preprocess(img).unsqueeze(0)
+    
+    with torch.no_grad():
+        # --- MobileNet 推論與計時 ---
+        start_mb = time.perf_counter()
+        out_mb = mobilenet(img_tensor)
+        end_mb = time.perf_counter()
+        
+        # --- EfficientNet 推論與計時 ---
+        start_ef = time.perf_counter()
+        out_ef = efficientnet(img_tensor)
+        end_ef = time.perf_counter()
+        
+    # 計算耗時 (轉換為毫秒 ms 並取小數點後兩位)
+    latency_mb = f"{(end_mb - start_mb) * 1000:.2f} ms"
+    latency_ef = f"{(end_ef - start_ef) * 1000:.2f} ms"
+    
+    # 處理機率與標籤
+    prob_mb = torch.nn.functional.softmax(out_mb[0], dim=0)
+    prob_ef = torch.nn.functional.softmax(out_ef[0], dim=0)
+    
+    top3_mb = torch.topk(prob_mb, 3)
+    top3_ef = torch.topk(prob_ef, 3)
+    
+    res_mb = {labels[top3_mb.indices[i]]: float(top3_mb.values[i]) for i in range(3)}
+    res_ef = {labels[top3_ef.indices[i]]: float(top3_ef.values[i]) for i in range(3)}
+    
+    # 回傳 4 個值，對應 Gradio 的 4 個輸出元件
+    return res_mb, latency_mb, res_ef, latency_ef
+
+# 5. 建立含推論時間的互動式網頁介面
+demo = gr.Interface(
+    fn=predict_image,
+    inputs=gr.Image(type="pil", label="上傳測試圖片"),
+    outputs=[
+        gr.Label(label="MobileNetV3 預測結果"), 
+        gr.Textbox(label="MobileNetV3 運算耗時 (延遲)"),
+        gr.Label(label="EfficientNet-B0 預測結果"),
+        gr.Textbox(label="EfficientNet-B0 運算耗時 (延遲)")
+    ],
+    title="無人機邊緣運算：輕量化 CNN 效能與延遲比較",
+    description="除了辨識準確率，本展示加入毫秒 (ms) 級的推論時間監控，用以評估模型在無人機高頻率飛控決策中的即時性 (Real-time capability)。",
+    allow_flagging="never"
+)
+
+demo.launch(debug=True)
